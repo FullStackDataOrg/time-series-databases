@@ -1,0 +1,55 @@
+flowchart LR
+
+    subgraph GEN["Data Generation"]
+        G["generate_sensor.py\n30 devices × 7 days\n18,144,000 rows\nSeed 42"]
+        P["data/sensors.parquet\n~180MB Snappy"]
+        G --> P
+    end
+
+    subgraph INGEST["Ingest Layer"]
+        IP["ingest_postgres.py\nCOPY + btree index\n(device_id, ts DESC)"]
+        IT["ingest_timescale.py\nCOPY → hypertable\ncontinuous aggregate\nretention policy 30d"]
+        II["ingest_influx.py\nline protocol\nbatch 5k points\ntag: device_id"]
+    end
+
+    P --> IP
+    P --> IT
+    P --> II
+
+    subgraph INFRA["Infrastructure — Docker Compose"]
+        PG[("Vanilla PostgreSQL 15\nport 5432\n18,144,000 rows\nbtree indexes only")]
+        TS[("TimescaleDB PG15\nport 5433\n18,144,000 rows\nhypertable + CA")]
+        IN[("InfluxDB 2.7\nport 8086\n18,144,000 points\ntag index on device_id")]
+    end
+
+    IP --> PG
+    IT --> TS
+    II --> IN
+
+    subgraph TSDB["TimescaleDB Internals"]
+        HT["Hypertable\n168 hourly chunks\n7 days × 24h"]
+        CA["sensor_readings_hourly\ncontinuous aggregate\npre-computed hourly avgs"]
+        RP["Retention Policy\ndrop chunks > 30 days\nO(1) delete"]
+        HT --> CA
+        HT --> RP
+    end
+
+    TS --- TSDB
+
+    subgraph BENCH["Benchmark — benchmark_queries.py"]
+        Q1["Q1 Last value\nDISTINCT ON vs last()\nInfluxDB wins 83.9×"]
+        Q2["Q2 Rolling avg\nAVG OVER vs timedMovingAverage\nInfluxDB wins 5.9×"]
+        Q3["Q3 Gap detection\nLEAD() vs elapsed()\nTimescaleDB wins 1.3×"]
+        Q4["Q4 Hourly downsample\nCA view vs live GROUP BY\nTimescaleDB wins 76.4×"]
+        Q5["Q5 Range scan\n86,400 rows one device\nVanilla PG wins"]
+    end
+
+    PG --> BENCH
+    TS --> BENCH
+    IN --> BENCH
+
+    subgraph OUT["Output"]
+        R["data/benchmark_results.json\ntimings + speedup table"]
+    end
+
+    BENCH --> R
